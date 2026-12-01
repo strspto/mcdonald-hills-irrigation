@@ -317,14 +317,11 @@ app.post('/manual', requireLogin, requireCsrf, async (req, res) => {
       // actually happened to zones that appeared to silently skip earlier
       // — their Run command hit this same rate limit and errored out
       // before ever reaching the relay.
-      if (await hasPendingStops()) {
-        flash(req, 'error', 'Already stopping zones — give it a minute rather than clicking Stop All again (repeated clicks queue duplicate stop commands and can trip Hydrawise\'s rate limit).');
-        return res.redirect('/manual');
-      }
-      // Stop has no natural "duration" to space by, but the same rate
-      // limit still applies — space stops out safely instead of firing
-      // all of them in the same instant.
-      dispatchSequentialStops(zones, hc, actor);
+      // Stop All is immediate: one Hydrawise stopall + every wireless
+      // valve closed at once, and anything queued is cancelled.
+      const stopResult = await stopEverythingNow(hc, actor);
+      flash(req, stopResult.ok ? 'success' : 'error', stopResult.message);
+      return res.redirect('/manual');
     }
 
     await logRun(null, null, action, action === 'runall' ? minutes : null, actor, 'success', 'All enabled zones');
@@ -487,15 +484,9 @@ app.post('/api/hotlist/add', requireLogin, requireCsrf, async (req, res) => {
 // start a few seconds after Stop All was tapped.
 app.post('/api/hotlist/stopall', requireLogin, requireCsrf, async (req, res) => {
   const actor = actorLabel(req);
-  if (await hasPendingStops()) {
-    return res.json({ ok: false, message: 'Already stopping zones — give it a moment.' });
-  }
-  await query(`DELETE FROM pending_zone_runs WHERE action = 'run'`);
-  const { rows: zones } = await query('SELECT * FROM zones WHERE enabled = true ORDER BY number');
   const hc = await HydrawiseClient.create();
-  dispatchSequentialStops(zones, hc, actor);
-  await logRun(null, null, 'stopall', null, actor, 'success', 'Hot List: stop all');
-  res.json({ ok: true, message: 'Stopping all zones.' });
+  const stopResult = await stopEverythingNow(hc, actor);
+  res.json(stopResult);
 });
 
 function hotListItemHtml(it) {
@@ -1471,6 +1462,20 @@ async function queueNextRun(remainingRuns, afterMinutes, hc, triggeredBy, progra
   // is pointless — move straight on to the next zone — and there is nothing
   // to stop, so no closing stop is queued (a stale one used to fire later and
   // cut off a manual re-run of the same zone mid-run).
+  // Stop All was pressed while this step was in flight (after its start was
+  // kicked off): do not chain anything further, and make sure the zone that
+  // just started does not keep running past the Stop All.
+  if (startedAtMs && await stopAllSince(startedAtMs)) {
+    if (currentZoneId && !currentFailed) {
+      try {
+        const { rows: cz } = await query('SELECT * FROM zones WHERE id = $1', [currentZoneId]);
+        if (cz[0]) await hc.stopZone(cz[0], 'stop-all (cancelled in flight)', null, { bypassThrottle: true });
+      } catch (e) {
+        console.error('[stop all] could not stop in-flight zone:', e);
+      }
+    }
+    return;
+  }
   const fireAt = currentFailed
     ? new Date(Date.now() + 5000)
     : new Date((startedAtMs || Date.now()) + afterMinutes * 60000);
@@ -1495,6 +1500,61 @@ async function queueNextRun(remainingRuns, afterMinutes, hc, triggeredBy, progra
      VALUES ($1,$2,'run',$3,$4,$5,$6,$7)`,
     [next.zone.id, programId, next.minutes, triggeredBy, fireAt, JSON.stringify(remainingForDb), currentFailed ? null : (currentZoneId || null)]
   );
+}
+
+/**
+ * Stop All bookkeeping. Pressing Stop All records a marker time
+ * (settings.stopall_epoch). Anything that was started or queued BEFORE that
+ * moment belongs to a plan the user has just cancelled, so the queue
+ * processor and the chain-advancing code check it and drop that work.
+ * This closes the hole where a chain step that had already been pulled out
+ * of the queue (mid-start, or waiting on a Hydrawise throttle retry)
+ * survived Stop All and started the next hole a few minutes later.
+ */
+async function stopAllSince(sinceMs) {
+  const v = parseInt(await getSetting('stopall_epoch', '0'), 10) || 0;
+  return v > sinceMs;
+}
+
+/**
+ * Stop All: stop everything NOW.
+ *  1. Mark the cancel time and wipe the whole queue (runs AND stops).
+ *  2. One Hydrawise `stopall` call plus a radio close to every wireless
+ *     valve, in parallel (see HydrawiseClient.stopAll). Not throttled.
+ *  3. Only if the Hydrawise stopall call itself fails: fall back to the old
+ *     one-at-a-time stop sweep, starting with the zone believed running.
+ */
+async function stopEverythingNow(hc, actor) {
+  const lastMark = parseInt(await getSetting('stopall_epoch', '0'), 10) || 0;
+  if (Date.now() - lastMark < 4000) {
+    return { ok: true, message: 'Already stopping everything.' };
+  }
+  await setSetting('stopall_epoch', String(Date.now()));
+  await query('DELETE FROM pending_zone_runs');
+  const { rows: zones } = await query('SELECT * FROM zones WHERE enabled = true ORDER BY number');
+  const { controller, radio } = await hc.stopAll(zones, actor);
+  const radioFailed = radio.filter((r) => r.status === 'rejected' || !(r.value && r.value.ok)).length;
+  const radioNote = radioFailed
+    ? ` ${radioFailed} wireless valve${radioFailed === 1 ? '' : 's'} did not confirm closing (they shut themselves off when their run time ends).`
+    : '';
+  if (controller.ok) {
+    return { ok: true, message: 'Stopped all zones.' + radioNote };
+  }
+  // Fallback: Hydrawise refused stopall. Stop the zone believed running first.
+  const runningId = await currentlyRunningZoneId();
+  let rest = zones;
+  if (runningId) {
+    const running = zones.find((z) => z.id === runningId);
+    if (running) {
+      await hc.stopZone(running, actor, null, { bypassThrottle: true });
+      rest = zones.filter((z) => z.id !== runningId);
+    }
+  }
+  await dispatchSequentialStops(rest, hc, actor);
+  return {
+    ok: false,
+    message: `Hydrawise stop-all failed (${controller.message}). Stopping the running zone, then the rest one at a time.` + radioNote,
+  };
 }
 
 /** Same idea as dispatchSequentialRuns, but for Stop — no natural duration to space by, so a fixed safe interval is used instead. Also DB-queued for the same restart-safety reason. */
@@ -1548,6 +1608,11 @@ async function runDuePendingZones(hc) {
         continue;
       }
       if (row.action === 'run') {
+        // Cancelled by a Stop All pressed after this step was queued.
+        if (await stopAllSince(new Date(row.created_at).getTime())) {
+          console.log(`[pending run] zone ${zone.id} dropped: Stop All was pressed after it was queued.`);
+          continue;
+        }
         // Stop the PREVIOUS zone immediately before starting this one —
         // both off this same tick, back-to-back — rather than leaving the
         // previous zone to expire on Hydrawise's own independent timer.
@@ -1621,6 +1686,10 @@ async function runDuePendingZones(hc) {
         const isExternalRateLimit = !isInternalThrottle && /exceeded maximum/i.test(result.message || '');
         if (!result.ok && (isInternalThrottle || isExternalRateLimit)) {
           const retryDelayMs = isInternalThrottle ? 300000 : 90000;
+          if (await stopAllSince(new Date(row.created_at).getTime())) {
+            console.log(`[pending run] zone ${zone.id} not retried: Stop All was pressed.`);
+            continue;
+          }
           console.log(`[pending run] zone ${zone.id} hit ${isInternalThrottle ? 'our own' : 'Hydrawise\'s'} rate limit — retrying in ${retryDelayMs / 1000}s instead of skipping ahead.`);
           await query(
             `INSERT INTO pending_zone_runs (zone_id, program_id, action, minutes, triggered_by, fire_at, remaining_runs, previous_zone_id)
@@ -1706,9 +1775,10 @@ async function hasPendingStops() {
  */
 async function isSequenceBusy() {
   const { rows } = await query(
-    `SELECT ts, duration_minutes FROM run_log
-     WHERE action = 'run' AND zone_id IS NOT NULL AND duration_minutes IS NOT NULL AND status = 'success'
-     ORDER BY ts DESC LIMIT 1`
+    `SELECT r.ts, r.duration_minutes FROM run_log r
+     WHERE r.action = 'run' AND r.zone_id IS NOT NULL AND r.duration_minutes IS NOT NULL AND r.status = 'success'
+       AND NOT EXISTS (SELECT 1 FROM run_log s WHERE s.status = 'success' AND s.ts > r.ts AND (s.action = 'stopall' OR (s.action = 'stop' AND s.zone_id = r.zone_id)))
+     ORDER BY r.ts DESC LIMIT 1`
   );
   if (!rows.length) return false;
   const finishesAt = new Date(rows[0].ts).getTime() + rows[0].duration_minutes * 60000;
@@ -1747,9 +1817,10 @@ async function runProgramZones(program, hc, triggeredBy) {
  * List needs to know WHICH zone to chain the next addition off of. */
 async function currentlyRunningZoneId() {
   const { rows } = await query(
-    `SELECT zone_id, ts, duration_minutes FROM run_log
-     WHERE action = 'run' AND zone_id IS NOT NULL AND duration_minutes IS NOT NULL AND status = 'success'
-     ORDER BY ts DESC LIMIT 1`
+    `SELECT r.zone_id, r.ts, r.duration_minutes FROM run_log r
+     WHERE r.action = 'run' AND r.zone_id IS NOT NULL AND r.duration_minutes IS NOT NULL AND r.status = 'success'
+       AND NOT EXISTS (SELECT 1 FROM run_log s WHERE s.status = 'success' AND s.ts > r.ts AND (s.action = 'stopall' OR (s.action = 'stop' AND s.zone_id = r.zone_id)))
+     ORDER BY r.ts DESC LIMIT 1`
   );
   if (!rows.length) return null;
   const finishesAt = new Date(rows[0].ts).getTime() + rows[0].duration_minutes * 60000;
@@ -1900,8 +1971,23 @@ async function hotListQueueView() {
  * each had a real ~1 minute pump-off gap between them, matching this
  * tick's old 60s granularity almost exactly).
  */
+let _lastTickMs = 0;
+let _lastHeartbeatMs = 0;
 async function pendingZonesTick() {
   try {
+    // Stall detector: ticks should land every ~5 s. A long gap means this
+    // process was frozen, asleep or restarted, and queued steps waited.
+    // Recorded in settings so it can be inspected later from the database.
+    const nowMs = Date.now();
+    if (_lastTickMs && nowMs - _lastTickMs > 30000) {
+      console.warn(`[pending zones] tick gap of ${Math.round((nowMs - _lastTickMs) / 1000)}s`);
+      await setSetting('scheduler_last_stall', JSON.stringify({ at: new Date(nowMs).toISOString(), gap_s: Math.round((nowMs - _lastTickMs) / 1000) }));
+    }
+    _lastTickMs = nowMs;
+    if (nowMs - _lastHeartbeatMs > 60000) {
+      _lastHeartbeatMs = nowMs;
+      await setSetting('scheduler_heartbeat', new Date(nowMs).toISOString());
+    }
     const hc = await HydrawiseClient.create();
     await runDuePendingZones(hc);
   } catch (err) {
